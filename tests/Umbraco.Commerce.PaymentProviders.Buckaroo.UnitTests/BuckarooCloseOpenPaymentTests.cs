@@ -179,15 +179,27 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo.UnitTests
         }
 
         [Fact]
-        public async Task Given_The_Close_Fails_When_The_Form_Is_Generated_Then_A_Warning_Is_Logged_And_The_Form_Is_Still_Built()
+        public async Task Given_The_Close_Fails_When_The_Form_Is_Generated_Then_A_Warning_Without_The_Key_Or_Exception_Is_Logged_And_The_Form_Is_Still_Built()
         {
-            _handler.Respond = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+            _handler.Respond = (_, _) => throw new HttpRequestException($"Buckaroo refused transaction {Key}");
 
             PaymentFormResult result = await NewProvider().GenerateFormAsync(NewContext(Key, NewSettings(true)));
 
             result.MetaData.Should().Contain(BuckarooOneTimePaymentProvider.TransactionKeyMetaDataKey, NewKey);
-            _logger.Verify(x => x.Warn(It.IsAny<Exception>(), It.IsAny<string>(), It.IsAny<object[]>()), Times.Once);
+            var warnings = _logger.Invocations.Where(i => i.Method.Name == "Warn").ToList();
+            warnings.Should().ContainSingle();
+            warnings.Single().Arguments.SelectMany(Flatten).Should().Contain("ORDER-1");
+            // No entry above Debug may carry an exception, or the key in any argument or in its text.
+            foreach (var entry in _logger.Invocations.Where(i => i.Method.Name != "Debug" && i.Method.Name != "IsEnabled"))
+            {
+                entry.Arguments.SelectMany(Flatten).Any(a => a is Exception || (a != null && a.ToString()!.Contains(Key, StringComparison.Ordinal))).Should().BeFalse();
+            }
+
+            // The detail is kept at Debug, with the key.
+            _logger.Invocations.Any(i => i.Method.Name == "Debug" && i.Arguments[0] is string template && template.Contains("could not be closed", StringComparison.Ordinal) && i.Arguments.SelectMany(Flatten).Any(a => a is string text && text == Key)).Should().BeTrue();
         }
+
+        private static IEnumerable<object?> Flatten(object? argument) => argument is object[] items ? items : [argument];
 
         [Fact]
         public async Task Given_The_Caller_Cancels_During_The_Close_When_The_Form_Is_Generated_Then_The_Cancellation_Propagates_And_No_Transaction_Is_Started()

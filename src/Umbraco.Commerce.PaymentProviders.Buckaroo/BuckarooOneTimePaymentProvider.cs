@@ -76,7 +76,9 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                Logger.Warn(ex, "Buckaroo - failed to close the previous transaction for order {OrderNumber} before creating a new one", context.Order.OrderNumber);
+                // The detail carries the stored key, so it goes to Debug as plain arguments.
+                Logger.Warn("Buckaroo - failed to close the previous transaction for order {OrderNumber} before creating a new one", context.Order.OrderNumber);
+                Logger.Debug("Buckaroo - transaction {TransactionKey} for order {OrderNumber} could not be closed: {Error}", context.Order.Properties[TransactionKeyMetaDataKey]?.Value ?? string.Empty, context.Order.OrderNumber, ex);
             }
 
             BuckarooSdk.DataTypes.Response.RequestResponse response = await StartTransactionAsync(context).ConfigureAwait(false);
