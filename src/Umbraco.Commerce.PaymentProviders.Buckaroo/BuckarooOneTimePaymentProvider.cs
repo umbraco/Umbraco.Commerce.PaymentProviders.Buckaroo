@@ -152,7 +152,7 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo
             string? transactionKey = context.Order.Properties[TransactionKeyMetaDataKey]?.Value;
             if (string.IsNullOrWhiteSpace(transactionKey))
             {
-                Logger.Info("Buckaroo order {OrderNumber} has no transaction to close", context.Order.OrderNumber);
+                Logger.Debug("Buckaroo order {OrderNumber} has no transaction to close", context.Order.OrderNumber);
                 return;
             }
 

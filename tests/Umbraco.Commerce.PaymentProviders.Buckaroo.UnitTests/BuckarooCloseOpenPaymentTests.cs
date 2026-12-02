@@ -99,12 +99,12 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo.UnitTests
         [InlineData(null)]
         [InlineData("")]
         [InlineData("   ")]
-        public async Task Given_No_Stored_Key_When_Closing_Then_Nothing_Is_Sent_And_Information_Is_Logged(string? key)
+        public async Task Given_No_Stored_Key_When_Closing_Then_Nothing_Is_Sent_And_Nothing_Is_Logged_At_Information_Or_Above(string? key)
         {
             await NewProvider().CloseOpenPaymentAsync(NewContext(key, NewSettings(true)));
 
             _handler.Requests.Should().BeEmpty();
-            VerifyInfoLogged("no transaction to close");
+            VerifyNothingLoggedAtInformationOrAbove();
         }
 
         [Fact]
@@ -124,8 +124,7 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo.UnitTests
         {
             await NewProvider().CloseOpenPaymentAsync(NewContext(Key, NewSettings(true)));
 
-            _logger.Verify(x => x.Info(It.IsAny<string>(), It.IsAny<object[]>()), Times.Never);
-            _logger.Verify(x => x.Warn(It.IsAny<string>(), It.IsAny<object[]>()), Times.Never);
+            VerifyNothingLoggedAtInformationOrAbove();
         }
 
         [Fact]
@@ -176,6 +175,7 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo.UnitTests
 
             _handler.Requests.Should().BeEmpty();
             result.MetaData.Should().Contain(BuckarooOneTimePaymentProvider.TransactionKeyMetaDataKey, NewKey);
+            VerifyNothingLoggedAtInformationOrAbove();
         }
 
         [Fact]
@@ -349,6 +349,14 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo.UnitTests
             _logger.Verify(
                 x => x.Info(It.Is<string>(m => m.Contains(fragment, StringComparison.Ordinal)), It.IsAny<object[]>()),
                 Times.Once);
+
+        private void VerifyNothingLoggedAtInformationOrAbove()
+        {
+            _logger.Verify(x => x.Info(It.IsAny<string>(), It.IsAny<object[]>()), Times.Never);
+            _logger.Verify(x => x.Warn(It.IsAny<string>(), It.IsAny<object[]>()), Times.Never);
+            _logger.Verify(x => x.Warn(It.IsAny<Exception>(), It.IsAny<string>(), It.IsAny<object[]>()), Times.Never);
+            _logger.Verify(x => x.Error(It.IsAny<string>(), It.IsAny<object[]>()), Times.Never);
+        }
 
         private void VerifyNothingLoggedAtInformationWith(string value) =>
             _logger.Verify(x => x.Info(It.IsAny<string>(), It.Is<object[]>(a => a.Contains(value))), Times.Never);
