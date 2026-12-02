@@ -50,9 +50,16 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo
             new("buckarooChargeId"),
             new("buckarooCardCountry"),
             new(PaymentMethodMetaDataKey),
+            new(TransactionKeyMetaDataKey),
         ];
 
         internal const string PaymentMethodMetaDataKey = "buckarooPaymentMethod";
+
+        // The key Buckaroo returns when the payment is started. Core stores it server-side on the order.
+        internal const string TransactionKeyMetaDataKey = "buckarooTransactionKey";
+
+        // Seam for the cancel call, so specs can run without reaching Buckaroo.
+        internal IBuckarooCancelClient CancelClient { get; set; } = new BuckarooCancelClient();
 
         public override async Task<PaymentFormResult> GenerateFormAsync(PaymentProviderContext<BuckarooOneTimeSettings> context, CancellationToken cancellationToken = default)
         {
@@ -93,10 +100,44 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo
                 .ExecuteAsync()
                 .ConfigureAwait(false);
 
+            return CreateFormResult(response);
+        }
+
+        internal static PaymentFormResult CreateFormResult(BuckarooSdk.DataTypes.Response.RequestResponse response)
+        {
+            Dictionary<string, string> metaData = [];
+            if (!string.IsNullOrWhiteSpace(response.Key))
+            {
+                metaData.Add(TransactionKeyMetaDataKey, response.Key);
+            }
+
             return new PaymentFormResult
             {
                 Form = new PaymentForm(response.RequiredAction.RedirectURL),
+                MetaData = metaData,
             };
+        }
+
+        public override async Task CloseOpenPaymentAsync(PaymentProviderContext<BuckarooOneTimeSettings> context, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(context);
+
+            string? transactionKey = context.Order.Properties[TransactionKeyMetaDataKey]?.Value;
+            if (string.IsNullOrWhiteSpace(transactionKey))
+            {
+                Logger.Info("Buckaroo - no transaction key is stored on order {OrderNumber}, so there is nothing to close", context.Order.OrderNumber);
+                return;
+            }
+
+            // Failures are not caught here: the caller decides what to do with them.
+            BuckarooCancelResult result = await CancelClient.CancelAsync(context.Settings, transactionKey, cancellationToken).ConfigureAwait(false);
+            if (result.Outcome == BuckarooCancelOutcome.NotCancellable)
+            {
+                Logger.Info("Buckaroo - transaction {TransactionKey} for order {OrderNumber} was reported as not cancellable (status: {Status}), so there is nothing to close", transactionKey, context.Order.OrderNumber, result.StatusDetail ?? "none given");
+                return;
+            }
+
+            Logger.Info("Buckaroo - cancelled transaction {TransactionKey} for order {OrderNumber}", transactionKey, context.Order.OrderNumber);
         }
 
         public override async Task<CallbackResult> ProcessCallbackAsync(PaymentProviderContext<BuckarooOneTimeSettings> context, CancellationToken cancellationToken = default)
