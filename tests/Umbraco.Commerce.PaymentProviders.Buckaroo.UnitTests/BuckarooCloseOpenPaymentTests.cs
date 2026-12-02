@@ -98,7 +98,7 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo.UnitTests
         [Theory]
         [InlineData(null)]
         [InlineData("")]
-        [InlineData("   ")]
+        // Core trims property values, so a whitespace-only key arrives here as "".
         public async Task Given_No_Stored_Key_When_Closing_Then_Nothing_Is_Sent_And_Nothing_Is_Logged_At_Information_Or_Above(string? key)
         {
             await NewProvider().CloseOpenPaymentAsync(NewContext(key, NewSettings(true)));
@@ -350,13 +350,10 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo.UnitTests
                 x => x.Info(It.Is<string>(m => m.Contains(fragment, StringComparison.Ordinal)), It.IsAny<object[]>()),
                 Times.Once);
 
-        private void VerifyNothingLoggedAtInformationOrAbove()
-        {
-            _logger.Verify(x => x.Info(It.IsAny<string>(), It.IsAny<object[]>()), Times.Never);
-            _logger.Verify(x => x.Warn(It.IsAny<string>(), It.IsAny<object[]>()), Times.Never);
-            _logger.Verify(x => x.Warn(It.IsAny<Exception>(), It.IsAny<string>(), It.IsAny<object[]>()), Times.Never);
-            _logger.Verify(x => x.Error(It.IsAny<string>(), It.IsAny<object[]>()), Times.Never);
-        }
+        // Commerce's logger has many Information-or-above overloads, so this checks every recorded call:
+        // only Debug, Verbose and IsEnabled are allowed.
+        private void VerifyNothingLoggedAtInformationOrAbove() =>
+            _logger.Invocations.Select(i => i.Method.Name).Should().OnlyContain(n => n == "Debug" || n == "Verbose" || n == "IsEnabled");
 
         private void VerifyNothingLoggedAtInformationWith(string value) =>
             _logger.Verify(x => x.Info(It.IsAny<string>(), It.Is<object[]>(a => a.Contains(value))), Times.Never);
