@@ -1,59 +1,77 @@
 using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using BuckarooSdk.DataTypes.RequestBases;
-using BuckarooSdk.DataTypes.Response;
-using BuckarooSdk.Logging;
-using BuckarooSdk.Transaction.Cancel;
+using BuckarooSdk.Connection;
+using Umbraco.Commerce.PaymentProviders.Buckaroo.Webhooks;
 
 namespace Umbraco.Commerce.PaymentProviders.Buckaroo.Extensions
 {
-    internal sealed class BuckarooCancelClient : IBuckarooCancelClient
+    /// <summary>
+    /// Cancels a Buckaroo transaction with GET /json/Transaction/Cancel/{transactionKey}, signed with Buckaroo's
+    /// HMAC authorization scheme.
+    /// </summary>
+    internal sealed class BuckarooCancelClient
     {
-        private readonly Func<ConfiguredCancelTransaction, RequestResponse?> _execute;
+        private const string LiveHost = "checkout.buckaroo.nl";
+        private const string TestHost = "testcheckout.buckaroo.nl";
+
+        // One client for every call, so sockets are reused. Settable so the unit tests can install a guard that
+        // blocks real requests.
+        internal static HttpClient DefaultHttpClient { get; set; } = new() { Timeout = TimeSpan.FromSeconds(30) };
+
+        private readonly HttpClient _httpClient;
+        private readonly SignatureCalculationService _signatureService = new();
 
         public BuckarooCancelClient()
-            : this(request => request.Execute())
+            : this(DefaultHttpClient)
         {
         }
 
-        // The execute step is a seam so specs can run the client without the SDK sending anything.
-        internal BuckarooCancelClient(Func<ConfiguredCancelTransaction, RequestResponse?> execute)
+        // The HTTP client is a seam so specs can answer the request without reaching Buckaroo.
+        internal BuckarooCancelClient(HttpClient httpClient)
         {
-            _execute = execute;
+            _httpClient = httpClient;
         }
 
-        public async Task<BuckarooCancelResult> CancelAsync(BuckarooSettingsBase settings, string transactionKey, CancellationToken cancellationToken)
+        /// <summary>
+        /// Returns whether Buckaroo cancelled the transaction. False means Buckaroo answered that it was not
+        /// cancelled. Every other failure is thrown.
+        /// </summary>
+        public async Task<bool> CancelAsync(BuckarooSettingsBase settings, string transactionKey, CancellationToken cancellationToken)
         {
             ArgumentNullException.ThrowIfNull(settings);
-            cancellationToken.ThrowIfCancellationRequested();
-
-            using RawResponseLogger logger = new();
-            ConfiguredCancelTransaction request = PrepareRequest(settings, transactionKey, logger);
-
-            // The SDK only has a blocking Execute with no cancellation token. It runs on a pool thread, and
-            // WaitAsync lets the caller stop waiting when the token is cancelled. The SDK call itself is not
-            // interrupted: it finishes or times out in the background and its result is dropped.
-            // The SDK swallows transport and HTTP failures and returns null.
-            RequestResponse? response = await Task.Run(() => _execute(request), cancellationToken)
-                .WaitAsync(cancellationToken)
-                .ConfigureAwait(false);
-            if (response is null)
-            {
-                throw new InvalidOperationException("Buckaroo did not return a usable response to the cancel request.");
-            }
-
-            return ParseOutcome(logger.RawResponse, transactionKey);
-        }
-
-        internal static ConfiguredCancelTransaction PrepareRequest(BuckarooSettingsBase settings, string transactionKey, ILogger? logger = null)
-        {
             ValidateTransactionKey(transactionKey);
 
-            return BuckarooClientHelper.GetAuthenticatedRequest(settings, logger)
-                .CancelTransactionRequest()
-                .CancelMultiple(new CancelTransactionBase(transactionKey));
+            BuckarooApiCredentials credentials = settings.GetApiCredentials();
+            if (string.IsNullOrWhiteSpace(credentials.SecretKey) || string.IsNullOrWhiteSpace(credentials.WebsiteKey))
+            {
+                throw new BuckarooInvalidSettingsException();
+            }
+
+            // The key comes from an order property, so it is escaped as a single path segment.
+            Uri uri = new($"https://{(credentials.IsLive ? LiveHost : TestHost)}/json/Transaction/Cancel/{Uri.EscapeDataString(transactionKey)}");
+            string signedUri = EncodeUriForSignature(uri);
+
+            using HttpRequestMessage request = new(HttpMethod.Get, uri);
+            string timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+            string nonce = Guid.NewGuid().ToString("N");
+            string authorization = _signatureService.CalculateSignature([], "GET", timestamp, nonce, signedUri, credentials.WebsiteKey, credentials.SecretKey);
+            request.Headers.Authorization = new AuthenticationHeaderValue("hmac", authorization);
+
+            using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            byte[] body = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+
+            VerifyResponseSignature(response, body, signedUri, credentials.SecretKey);
+
+            return ParseIsCanceled(body);
         }
 
         // The key comes from an order property, so it is checked before it is sent.
@@ -66,126 +84,44 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo.Extensions
             }
         }
 
-        // The SDK's response type has no IsCanceled, so it is read from the raw JSON body.
-        // Accepts IsCanceled at the top level, or on the matching item of a Transactions list.
-        internal static BuckarooCancelResult ParseOutcome(string? rawResponse, string transactionKey)
+        // Buckaroo signs the URL-encoded, lower-case host, path and query without the scheme.
+        private static string EncodeUriForSignature(Uri uri)
         {
-            if (string.IsNullOrWhiteSpace(rawResponse))
-            {
-                throw new InvalidOperationException("Buckaroo's cancel response could not be read.");
-            }
+#pragma warning disable CA1308 // Buckaroo asks for a lower-case string
+            return WebUtility.UrlEncode(uri.Authority + uri.PathAndQuery).ToLowerInvariant();
+#pragma warning restore CA1308
+        }
 
-            using JsonDocument document = JsonDocument.Parse(rawResponse);
+        // Buckaroo signs its answers with the same scheme, so an answer that does not verify is not trusted.
+        private void VerifyResponseSignature(HttpResponseMessage response, byte[] body, string signedUri, string secretKey)
+        {
+            if (!response.Headers.TryGetValues("Authorization", out IEnumerable<string>? values)
+                || values.FirstOrDefault() is not string header
+                || header.Split(':', ' ').Length < 5
+                || !_signatureService.VerifySignature(body, "GET", signedUri, secretKey, header))
+            {
+                throw new InvalidOperationException("Buckaroo's cancel response could not be verified.");
+            }
+        }
+
+        // Documented response: { "Key": "...", "IsCanceled": true|false }.
+        internal static bool ParseIsCanceled(byte[] body)
+        {
+            using JsonDocument document = JsonDocument.Parse(body);
             JsonElement root = document.RootElement;
             if (root.ValueKind == JsonValueKind.Object)
             {
-                if (TryGetBool(root, "IsCanceled", out bool isCanceled))
+                foreach (JsonProperty property in root.EnumerateObject())
                 {
-                    return ToResult(isCanceled, GetStatusDetail(root));
-                }
-
-                if (TryGetProperty(root, "Transactions", out JsonElement transactions) && transactions.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (JsonElement item in transactions.EnumerateArray())
+                    if (string.Equals(property.Name, "IsCanceled", StringComparison.OrdinalIgnoreCase)
+                        && property.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
                     {
-                        if (item.ValueKind == JsonValueKind.Object
-                            && TryGetProperty(item, "Key", out JsonElement key)
-                            && key.ValueKind == JsonValueKind.String
-                            && string.Equals(key.GetString(), transactionKey, StringComparison.OrdinalIgnoreCase)
-                            && TryGetBool(item, "IsCanceled", out bool itemCanceled))
-                        {
-                            return ToResult(itemCanceled, GetStatusDetail(item) ?? GetStatusDetail(root));
-                        }
+                        return property.Value.GetBoolean();
                     }
                 }
             }
 
             throw new InvalidOperationException("Buckaroo's cancel response did not say whether the transaction was cancelled.");
-        }
-
-        private static BuckarooCancelResult ToResult(bool isCanceled, string? statusDetail)
-            => new(isCanceled ? BuckarooCancelOutcome.Cancelled : BuckarooCancelOutcome.NotCancellable, statusDetail);
-
-        // "Status": { "Code": { "Code": 490, "Description": "..." } } when Buckaroo sends one.
-        private static string? GetStatusDetail(JsonElement element)
-        {
-            if (TryGetProperty(element, "Status", out JsonElement status) && status.ValueKind == JsonValueKind.Object
-                && TryGetProperty(status, "Code", out JsonElement code) && code.ValueKind == JsonValueKind.Object)
-            {
-                string? number = TryGetProperty(code, "Code", out JsonElement n) && n.ValueKind == JsonValueKind.Number ? n.GetRawText() : null;
-                string? description = TryGetProperty(code, "Description", out JsonElement d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null;
-                string detail = $"{number} {description}".Trim();
-                return detail.Length == 0 ? null : detail;
-            }
-
-            return null;
-        }
-
-        private static bool TryGetProperty(JsonElement element, string name, out JsonElement value)
-        {
-            foreach (JsonProperty property in element.EnumerateObject())
-            {
-                if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase))
-                {
-                    value = property.Value;
-                    return true;
-                }
-            }
-
-            value = default;
-            return false;
-        }
-
-        private static bool TryGetBool(JsonElement element, string name, out bool value)
-        {
-            value = false;
-            if (TryGetProperty(element, name, out JsonElement property) && property.ValueKind is JsonValueKind.True or JsonValueKind.False)
-            {
-                value = property.GetBoolean();
-                return true;
-            }
-
-            return false;
-        }
-
-        // Keeps the raw response body, which the SDK passes to its logger but does not return.
-        private sealed class RawResponseLogger : ILogger
-        {
-            public string? RawResponse { get; private set; }
-
-            public void HandleRawResponse(string response) => RawResponse = response;
-
-            public string GetRawResponse() => RawResponse ?? string.Empty;
-
-            public void AddProcessLogging(string processLog)
-            {
-            }
-
-            public void AddErrorLogging(string errorLog)
-            {
-            }
-
-            public void AddWarningLogging(string warning)
-            {
-            }
-
-            public string GetProcessLog() => string.Empty;
-
-            public string GetErrorLog() => string.Empty;
-
-            public string GetWarningLog() => string.Empty;
-
-            public string GetFullLog() => string.Empty;
-
-            public string GetRawRequest() => string.Empty;
-
-            public void HandleRawRequest(string request)
-            {
-            }
-
-            public void Dispose()
-            {
-            }
         }
     }
 }

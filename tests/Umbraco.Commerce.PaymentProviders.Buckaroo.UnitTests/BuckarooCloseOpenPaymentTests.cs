@@ -1,4 +1,8 @@
+using System.Net;
+using System.Net.Http;
 using System.Reflection;
+using System.Text;
+using BuckarooSdk.Connection;
 using FluentAssertions;
 using Moq;
 using Umbraco.Commerce.Common.Logging;
@@ -8,15 +12,18 @@ using Umbraco.Commerce.PaymentProviders.Buckaroo.Extensions;
 
 namespace Umbraco.Commerce.PaymentProviders.Buckaroo.UnitTests
 {
-    // Story PROV-BUCKAROO AC1-AC3. No spec here sends a request: the cancel call is faked at the provider's
-    // seam, and the SDK request is only built and inspected, never executed.
+    // Story PROV-BUCKAROO AC1-AC3 and R13. No spec here reaches Buckaroo: the cancel client talks to a fake HTTP
+    // handler, and the transaction start is faked at the provider's seam.
     public class BuckarooCloseOpenPaymentTests
     {
         private const string Key = "7691587684B745B685D08DF0A2C4CB9E";
+        private const string NewKey = "NEWKEY0000000000000000000000001";
+        private const string WebsiteKey = "site-key";
+        private const string SecretKey = "secret-key";
 
         private readonly Mock<ILogger<BuckarooOneTimePaymentProvider>> _logger = new();
-        private readonly FakeCancelClient _client = new();
-        private int _sends;
+        private readonly FakeHandler _handler = new();
+        private readonly List<string> _events = [];
 
         // AC1
         [Fact]
@@ -50,101 +57,41 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo.UnitTests
                 .Contain(x => x.PropertyAlias == BuckarooOneTimePaymentProvider.TransactionKeyMetaDataKey);
         }
 
-        // AC2
-        [Fact]
-        public async Task Given_A_Stored_Key_When_Closing_Then_The_Cancel_Is_Sent_For_That_Key_With_The_Settings_And_Token()
-        {
-            var settings = new BuckarooOneTimeSettings { WebsiteKey = "site", ApiKey = "secret" };
-            using var cts = new CancellationTokenSource();
-
-            await NewProvider().CloseOpenPaymentAsync(NewContext(Key, settings), cts.Token);
-
-            _client.Calls.Should().ContainSingle().Which.Should().Be((settings, Key, cts.Token));
-        }
-
+        // AC2: the cancel request, seen from the provider
         [Theory]
-        [InlineData(true, false)]
-        [InlineData(false, true)]
-        public void Given_Settings_When_The_Cancel_Request_Is_Built_Then_Credentials_And_Host_Come_From_The_Settings(bool isTestMode, bool expectedIsLive)
+        [InlineData(true, "testcheckout.buckaroo.nl")]
+        [InlineData(false, "checkout.buckaroo.nl")]
+        public async Task Given_A_Stored_Key_When_Closing_Then_The_Cancel_Goes_To_The_Settings_Host_For_That_Key_With_The_Settings_Credentials(bool isTestMode, string expectedHost)
         {
-            var settings = new BuckarooOneTimeSettings { WebsiteKey = "site-key", ApiKey = "secret-key", IsTestMode = isTestMode };
+            BuckarooOneTimeSettings settings = NewSettings(isTestMode);
 
-            object request = SdkRequest(BuckarooCancelClient.PrepareRequest(settings, Key));
+            await NewProvider().CloseOpenPaymentAsync(NewContext(Key, settings));
 
-            Read<string>(request, "WebsiteKey").Should().Be("site-key");
-            Read<string>(request, "ApiKey").Should().Be("secret-key");
-            Read<bool>(request, "IsLive").Should().Be(expectedIsLive);
-            Read<string>(request, "Endpoint").Should().EndWith("/json/transaction/cancelmultiple");
+            HttpRequestMessage request = _handler.Requests.Should().ContainSingle().Subject;
+            request.Method.Should().Be(HttpMethod.Get);
+            request.RequestUri!.Host.Should().Be(expectedHost);
+            request.RequestUri.AbsolutePath.Should().Be("/json/Transaction/Cancel/" + Key);
+            AssertSignedWith(request, SecretKey);
         }
 
         [Fact]
-        public void Given_A_Key_When_The_Cancel_Request_Is_Built_Then_It_Is_The_Only_Transaction_Cancelled()
+        public async Task Given_A_Stored_Key_When_Closing_Then_The_Callers_Token_Reaches_The_Request()
         {
-            var settings = new BuckarooOneTimeSettings { WebsiteKey = "site", ApiKey = "secret" };
-
-            var configured = BuckarooCancelClient.PrepareRequest(settings, Key);
-
-            object cancel = Read<object>(configured, "CancelTransaction");
-            Read<BuckarooSdk.DataTypes.RequestBases.CancelTransactionBase>(cancel, "CancelTransactionBase")
-                .Transactions.Should().ContainSingle().Which.Key.Should().Be(Key);
-        }
-
-        [Fact]
-        public async Task Given_A_Cancelled_Token_When_The_Cancel_Client_Runs_Then_It_Stops_Before_Building_Or_Sending()
-        {
-            // Blank credentials would fail the request build, so only the explicit token check can win.
-            using var cts = new CancellationTokenSource();
-            await cts.CancelAsync();
-
-            Func<Task> act = () => NewCancelClient().CancelAsync(new BuckarooOneTimeSettings(), Key, cts.Token);
-
-            await act.Should().ThrowAsync<OperationCanceledException>();
-            _sends.Should().Be(0);
-        }
-
-        [Fact]
-        public async Task Given_A_Token_Cancelled_While_The_Sdk_Call_Is_Running_When_The_Cancel_Client_Runs_Then_The_Caller_Stops_Waiting()
-        {
-            var settings = new BuckarooOneTimeSettings { WebsiteKey = "site", ApiKey = "secret" };
-            using var started = new ManualResetEventSlim();
-            using var release = new ManualResetEventSlim();
-            using var cts = new CancellationTokenSource();
-            var client = new BuckarooCancelClient(_ =>
+            _handler.Respond = (_, token) =>
             {
-                started.Set();
-                release.Wait(TimeSpan.FromSeconds(30));
-                return null;
-            });
+                // Never answers: it only ends when the token is cancelled.
+                var pending = new TaskCompletionSource<HttpResponseMessage>();
+                token.Register(() => pending.TrySetCanceled(token));
+                return pending.Task;
+            };
+            using var cts = new CancellationTokenSource();
 
-            Task task = client.CancelAsync(settings, Key, cts.Token);
-            started.Wait(TimeSpan.FromSeconds(10)).Should().BeTrue();
+            Task task = NewProvider().CloseOpenPaymentAsync(NewContext(Key, NewSettings(true)), cts.Token);
             await cts.CancelAsync();
 
-            // WaitAsync only bounds a failing run: a client that kept waiting would time out here instead of hanging.
+            // WaitAsync only bounds a failing run: a client that ignored the token would time out here.
             Func<Task> act = () => task.WaitAsync(TimeSpan.FromSeconds(5));
-            try
-            {
-                await act.Should().ThrowAsync<OperationCanceledException>("the caller must stop waiting when the token is cancelled");
-            }
-            finally
-            {
-                release.Set();
-            }
-        }
-
-        [Theory]
-        [InlineData("")]
-        [InlineData("  ")]
-        [InlineData(".")]
-        [InlineData("..")]
-        public async Task Given_An_Invalid_Key_When_The_Cancel_Client_Runs_Then_It_Is_Rejected_Without_Sending(string key)
-        {
-            var settings = new BuckarooOneTimeSettings { WebsiteKey = "site", ApiKey = "secret" };
-
-            Func<Task> act = () => NewCancelClient().CancelAsync(settings, key, CancellationToken.None);
-
-            await act.Should().ThrowAsync<ArgumentException>();
-            _sends.Should().Be(0);
+            await act.Should().ThrowAsync<OperationCanceledException>();
         }
 
         // AC3
@@ -154,78 +101,278 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo.UnitTests
         [InlineData("   ")]
         public async Task Given_No_Stored_Key_When_Closing_Then_Nothing_Is_Sent_And_Information_Is_Logged(string? key)
         {
-            await NewProvider().CloseOpenPaymentAsync(NewContext(key, new BuckarooOneTimeSettings()));
+            await NewProvider().CloseOpenPaymentAsync(NewContext(key, NewSettings(true)));
 
-            _client.Calls.Should().BeEmpty();
-            VerifyInfoLogged("nothing to close");
+            _handler.Requests.Should().BeEmpty();
+            VerifyInfoLogged("no transaction to close");
         }
 
         [Fact]
-        public async Task Given_Buckaroo_Says_Not_Cancellable_When_Closing_Then_Information_Is_Logged_And_It_Does_Not_Throw()
+        public async Task Given_Buckaroo_Says_Not_Cancelled_When_Closing_Then_Information_Is_Logged_Without_The_Key_And_It_Does_Not_Throw()
         {
-            _client.Result = new BuckarooCancelResult(BuckarooCancelOutcome.NotCancellable, "490 Failed");
+            _handler.Respond = (req, _) => Task.FromResult(NewSignedResponse(req, HttpStatusCode.OK, "{\"Key\":\"K\",\"IsCanceled\":false}", SecretKey));
 
-            Func<Task> act = () => NewProvider().CloseOpenPaymentAsync(NewContext(Key, new BuckarooOneTimeSettings()));
+            Func<Task> act = () => NewProvider().CloseOpenPaymentAsync(NewContext(Key, NewSettings(true)));
 
             await act.Should().NotThrowAsync();
-            VerifyInfoLogged("not cancellable");
-            _logger.Verify(x => x.Info(It.IsAny<string>(), It.Is<object[]>(a => a.Contains("490 Failed"))), Times.Once);
+            VerifyInfoLogged("not cancelled");
+            VerifyNothingLoggedAtInformationWith(Key);
         }
 
         [Fact]
-        public void Given_A_Response_With_A_Status_When_It_Is_Read_Then_The_Status_Detail_Is_Returned()
+        public async Task Given_A_Cancelled_Transaction_When_Closing_Then_Nothing_Is_Logged_At_Information_Or_Above()
         {
-            BuckarooCancelClient.ParseOutcome("{\"Key\":\"K\",\"IsCanceled\":false,\"Status\":{\"Code\":{\"Code\":690,\"Description\":\"Rejected\"}}}", "K")
-                .StatusDetail.Should().Be("690 Rejected");
+            await NewProvider().CloseOpenPaymentAsync(NewContext(Key, NewSettings(true)));
+
+            _logger.Verify(x => x.Info(It.IsAny<string>(), It.IsAny<object[]>()), Times.Never);
+            _logger.Verify(x => x.Warn(It.IsAny<string>(), It.IsAny<object[]>()), Times.Never);
+        }
+
+        [Fact]
+        public async Task Given_A_Stored_Key_When_Closing_Then_The_Key_Is_Only_Logged_At_Debug()
+        {
+            await NewProvider().CloseOpenPaymentAsync(NewContext(Key, NewSettings(true)));
+
+            _logger.Verify(x => x.Debug(It.IsAny<string>(), It.Is<object[]>(a => a.Contains(Key))), Times.Once);
+            VerifyNothingLoggedAtInformationWith(Key);
         }
 
         [Fact]
         public async Task Given_A_Cancel_Failure_When_Closing_Then_It_Is_Thrown()
         {
-            _client.Failure = new InvalidOperationException("boom");
+            _handler.Respond = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
 
-            Func<Task> act = () => NewProvider().CloseOpenPaymentAsync(NewContext(Key, new BuckarooOneTimeSettings()));
+            Func<Task> act = () => NewProvider().CloseOpenPaymentAsync(NewContext(Key, NewSettings(true)));
 
-            await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("boom");
+            await act.Should().ThrowAsync<HttpRequestException>();
+        }
+
+        // R13: GenerateFormAsync closes the previous transaction first
+        [Fact]
+        public async Task Given_A_Previous_Key_When_The_Form_Is_Generated_Then_It_Is_Closed_Before_The_New_Key_Is_Stored()
+        {
+            var provider = NewProvider();
+            _handler.Respond = (request, _) =>
+            {
+                _events.Add("cancel " + request.RequestUri!.Segments[^1]);
+                return Task.FromResult(NewSignedResponse(request, HttpStatusCode.OK, "{\"Key\":\"K\",\"IsCanceled\":true}", SecretKey));
+            };
+            provider.StartTransactionAsync = _ =>
+            {
+                _events.Add("start");
+                return Task.FromResult(NewResponse(NewKey));
+            };
+
+            PaymentFormResult result = await provider.GenerateFormAsync(NewContext(Key, NewSettings(true)));
+
+            _events.Should().Equal("cancel " + Key, "start");
+            result.MetaData.Should().Contain(BuckarooOneTimePaymentProvider.TransactionKeyMetaDataKey, NewKey);
+        }
+
+        [Fact]
+        public async Task Given_No_Previous_Key_When_The_Form_Is_Generated_Then_Nothing_Is_Cancelled_And_The_Form_Is_Built()
+        {
+            PaymentFormResult result = await NewProvider().GenerateFormAsync(NewContext(null, NewSettings(true)));
+
+            _handler.Requests.Should().BeEmpty();
+            result.MetaData.Should().Contain(BuckarooOneTimePaymentProvider.TransactionKeyMetaDataKey, NewKey);
+        }
+
+        [Fact]
+        public async Task Given_The_Close_Fails_When_The_Form_Is_Generated_Then_A_Warning_Is_Logged_And_The_Form_Is_Still_Built()
+        {
+            _handler.Respond = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+
+            PaymentFormResult result = await NewProvider().GenerateFormAsync(NewContext(Key, NewSettings(true)));
+
+            result.MetaData.Should().Contain(BuckarooOneTimePaymentProvider.TransactionKeyMetaDataKey, NewKey);
+            _logger.Verify(x => x.Warn(It.IsAny<Exception>(), It.IsAny<string>(), It.IsAny<object[]>()), Times.Once);
+        }
+
+        [Fact]
+        public async Task Given_The_Caller_Cancels_During_The_Close_When_The_Form_Is_Generated_Then_The_Cancellation_Propagates_And_No_Transaction_Is_Started()
+        {
+            using var cts = new CancellationTokenSource();
+            _handler.Respond = async (_, token) =>
+            {
+                await cts.CancelAsync();
+                token.ThrowIfCancellationRequested();
+                return default!;
+            };
+            var provider = NewProvider();
+            provider.StartTransactionAsync = _ =>
+            {
+                _events.Add("start");
+                return Task.FromResult(NewResponse(NewKey));
+            };
+
+            Func<Task> act = () => provider.GenerateFormAsync(NewContext(Key, NewSettings(true)), cts.Token);
+
+            await act.Should().ThrowAsync<OperationCanceledException>();
+            _events.Should().BeEmpty();
+        }
+
+        // The cancel client
+        [Fact]
+        public async Task Given_Credentials_When_The_Cancel_Client_Runs_Then_The_Request_Carries_A_Valid_Hmac_Authorization()
+        {
+            await NewClient().CancelAsync(NewSettings(true), Key, CancellationToken.None);
+
+            HttpRequestMessage request = _handler.Requests.Should().ContainSingle().Subject;
+            request.Headers.Authorization!.Scheme.Should().Be("hmac");
+            request.Headers.Authorization.Parameter.Should().StartWith(WebsiteKey + ":");
+            AssertSignedWith(request, SecretKey);
+            AssertNotSignedWith(request, "another-secret");
+        }
+
+        [Fact]
+        public async Task Given_A_Key_With_Reserved_Characters_When_The_Cancel_Client_Runs_Then_It_Is_Escaped_As_One_Path_Segment()
+        {
+            await NewClient().CancelAsync(NewSettings(true), "a/b?c#d", CancellationToken.None);
+
+            _handler.Requests.Should().ContainSingle().Which.RequestUri!.OriginalString
+                .Should().Be("https://testcheckout.buckaroo.nl/json/Transaction/Cancel/a%2Fb%3Fc%23d");
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData("  ")]
+        [InlineData(".")]
+        [InlineData("..")]
+        public async Task Given_An_Invalid_Key_When_The_Cancel_Client_Runs_Then_It_Is_Rejected_Without_Sending(string key)
+        {
+            Func<Task> act = () => NewClient().CancelAsync(NewSettings(true), key, CancellationToken.None);
+
+            await act.Should().ThrowAsync<ArgumentException>();
+            _handler.Requests.Should().BeEmpty();
+        }
+
+        [Fact]
+        public async Task Given_Blank_Credentials_When_The_Cancel_Client_Runs_Then_It_Is_Rejected_Without_Sending()
+        {
+            Func<Task> act = () => NewClient().CancelAsync(new BuckarooOneTimeSettings(), Key, CancellationToken.None);
+
+            await act.Should().ThrowAsync<BuckarooInvalidSettingsException>();
+            _handler.Requests.Should().BeEmpty();
         }
 
         [Theory]
         [InlineData("{\"Key\":\"K\",\"IsCanceled\":true}", true)]
         [InlineData("{\"Key\":\"K\",\"IsCanceled\":false}", false)]
-        [InlineData("{\"Transactions\":[{\"Key\":\"OTHER\",\"IsCanceled\":true},{\"Key\":\"k\",\"IsCanceled\":false}]}", false)]
-        [InlineData("{\"Transactions\":[{\"Key\":\"K\",\"IsCanceled\":true}]}", true)]
-        public void Given_A_Cancel_Response_When_It_Is_Read_Then_The_Outcome_Matches(string json, bool expectedCancelled)
+        public async Task Given_A_Cancel_Response_When_The_Cancel_Client_Runs_Then_The_Result_Matches_IsCanceled(string json, bool expected)
         {
-            BuckarooCancelClient.ParseOutcome(json, "K").Outcome.Should().Be(expectedCancelled ? BuckarooCancelOutcome.Cancelled : BuckarooCancelOutcome.NotCancellable);
+            _handler.Respond = (req, _) => Task.FromResult(NewSignedResponse(req, HttpStatusCode.OK, json, SecretKey));
+
+            bool cancelled = await NewClient().CancelAsync(NewSettings(true), Key, CancellationToken.None);
+
+            cancelled.Should().Be(expected);
+        }
+
+        [Theory]
+        [InlineData("{\"Key\":\"K\"}")]
+        [InlineData("{\"IsCanceled\":\"yes\"}")]
+        [InlineData("[]")]
+        public async Task Given_A_Response_That_Does_Not_Say_Cancelled_When_The_Cancel_Client_Runs_Then_It_Throws(string json)
+        {
+            _handler.Respond = (req, _) => Task.FromResult(NewSignedResponse(req, HttpStatusCode.OK, json, SecretKey));
+
+            Func<Task> act = () => NewClient().CancelAsync(NewSettings(true), Key, CancellationToken.None);
+
+            await act.Should().ThrowAsync<InvalidOperationException>();
+        }
+
+        [Theory]
+        [InlineData(HttpStatusCode.Forbidden)]
+        [InlineData(HttpStatusCode.NotFound)]
+        [InlineData(HttpStatusCode.InternalServerError)]
+        public async Task Given_An_Error_Status_When_The_Cancel_Client_Runs_Then_It_Throws(HttpStatusCode status)
+        {
+            _handler.Respond = (_, _) => Task.FromResult(new HttpResponseMessage(status));
+
+            Func<Task> act = () => NewClient().CancelAsync(NewSettings(true), Key, CancellationToken.None);
+
+            await act.Should().ThrowAsync<HttpRequestException>();
+        }
+
+        [Fact]
+        public async Task Given_A_Response_Signed_With_Another_Secret_When_The_Cancel_Client_Runs_Then_It_Throws()
+        {
+            _handler.Respond = (req, _) => Task.FromResult(NewSignedResponse(req, HttpStatusCode.OK, "{\"IsCanceled\":true}", "another-secret"));
+
+            Func<Task> act = () => NewClient().CancelAsync(NewSettings(true), Key, CancellationToken.None);
+
+            await act.Should().ThrowAsync<InvalidOperationException>();
         }
 
         [Theory]
         [InlineData(null)]
-        [InlineData("")]
-        [InlineData("{\"Status\":{\"Code\":{\"Code\":490}}}")]
-        [InlineData("{\"Transactions\":[{\"Key\":\"OTHER\",\"IsCanceled\":true}]}")]
-        [InlineData("[]")]
-        public void Given_A_Response_That_Does_Not_Say_Cancelled_When_It_Is_Read_Then_It_Throws(string? json)
+        [InlineData("not-a-signature")]
+        public async Task Given_A_Response_Without_A_Usable_Signature_When_The_Cancel_Client_Runs_Then_It_Throws(string? header)
         {
-            Action act = () => BuckarooCancelClient.ParseOutcome(json, "K");
+            _handler.Respond = (_, _) =>
+            {
+                var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"IsCanceled\":true}") };
+                if (header is not null)
+                {
+                    response.Headers.TryAddWithoutValidation("Authorization", header);
+                }
 
-            act.Should().Throw<InvalidOperationException>();
+                return Task.FromResult(response);
+            };
+
+            Func<Task> act = () => NewClient().CancelAsync(NewSettings(true), Key, CancellationToken.None);
+
+            await act.Should().ThrowAsync<InvalidOperationException>();
         }
 
-        // A cancel client whose SDK step records the send and returns nothing, so it can never reach a host.
-        private BuckarooCancelClient NewCancelClient() => new(_ =>
+        [Fact]
+        public async Task Given_No_Fake_Handler_When_The_Default_Cancel_Client_Runs_Then_The_Guard_Blocks_The_Request()
         {
-            _sends++;
-            return null;
-        });
+            Func<Task> act = () => new BuckarooCancelClient().CancelAsync(NewSettings(true), Key, CancellationToken.None);
+
+            await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("A spec tried to call*");
+        }
+
+        private static BuckarooOneTimeSettings NewSettings(bool isTestMode) =>
+            new() { WebsiteKey = WebsiteKey, ApiKey = SecretKey, IsTestMode = isTestMode };
+
+        private BuckarooCancelClient NewClient() => new(new HttpClient(_handler));
+
+        private BuckarooOneTimePaymentProvider NewProvider() =>
+            new(null!, _logger.Object, null!)
+            {
+                CancelClient = NewClient(),
+                StartTransactionAsync = _ => Task.FromResult(NewResponse(NewKey)),
+            };
 
         private void VerifyInfoLogged(string fragment) =>
             _logger.Verify(
                 x => x.Info(It.Is<string>(m => m.Contains(fragment, StringComparison.Ordinal)), It.IsAny<object[]>()),
                 Times.Once);
 
-        private BuckarooOneTimePaymentProvider NewProvider() =>
-            new(null!, _logger.Object, null!) { CancelClient = _client };
+        private void VerifyNothingLoggedAtInformationWith(string value) =>
+            _logger.Verify(x => x.Info(It.IsAny<string>(), It.Is<object[]>(a => a.Contains(value))), Times.Never);
+
+        private static string EncodedUri(HttpRequestMessage request) =>
+            WebUtility.UrlEncode(request.RequestUri!.Authority + request.RequestUri.PathAndQuery).ToLowerInvariant();
+
+        private static bool IsSignedWith(HttpRequestMessage request, string secret) =>
+            new SignatureCalculationService().VerifySignature([], "GET", EncodedUri(request), secret, "hmac " + request.Headers.Authorization!.Parameter);
+
+        private static void AssertSignedWith(HttpRequestMessage request, string secret) =>
+            IsSignedWith(request, secret).Should().BeTrue("the request must be signed with the settings' secret key");
+
+        private static void AssertNotSignedWith(HttpRequestMessage request, string secret) =>
+            IsSignedWith(request, secret).Should().BeFalse();
+
+        // An answer Buckaroo would sign: the same scheme, over the response body.
+        private static HttpResponseMessage NewSignedResponse(HttpRequestMessage request, HttpStatusCode status, string json, string secret)
+        {
+            var response = new HttpResponseMessage(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+            response.Headers.TryAddWithoutValidation("Authorization", "hmac " + new SignatureCalculationService().CalculateSignature(
+                Encoding.UTF8.GetBytes(json), "GET", "1700000000", "nonce", EncodedUri(request), WebsiteKey, secret));
+            return response;
+        }
 
         private static BuckarooSdk.DataTypes.Response.RequestResponse NewResponse(string? key) => new()
         {
@@ -233,28 +380,22 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo.UnitTests
             RequiredAction = new BuckarooSdk.DataTypes.Response.RequiredAction { RedirectURL = "https://pay.buckaroo.test/redirect" },
         };
 
-        private sealed class FakeCancelClient : IBuckarooCancelClient
+        private sealed class FakeHandler : HttpMessageHandler
         {
-            public List<(BuckarooSettingsBase Settings, string Key, CancellationToken Token)> Calls { get; } = [];
+            public List<HttpRequestMessage> Requests { get; } = [];
 
-            public BuckarooCancelResult Result { get; set; } = new(BuckarooCancelOutcome.Cancelled);
+            public Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? Respond { get; set; }
 
-            public Exception? Failure { get; set; }
-
-            public Task<BuckarooCancelResult> CancelAsync(BuckarooSettingsBase settings, string transactionKey, CancellationToken cancellationToken)
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
-                Calls.Add((settings, transactionKey, cancellationToken));
-                return Failure is null ? Task.FromResult(Result) : Task.FromException<BuckarooCancelResult>(Failure);
+                Requests.Add(request);
+                return Respond is null
+                    ? NewSignedResponse(request, HttpStatusCode.OK, "{\"Key\":\"K\",\"IsCanceled\":true}", SecretKey)
+                    : await Respond(request, cancellationToken).ConfigureAwait(false);
             }
         }
 
         private const BindingFlags Flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
-
-        private static T Read<T>(object target, string property) => (T)target.GetType().GetProperty(property, Flags)!.GetValue(target)!;
-
-        // ConfiguredCancelTransaction -> CancelTransaction -> AuthenticatedRequest -> Request (SDK internals)
-        private static object SdkRequest(object configured) =>
-            Read<object>(Read<object>(Read<object>(configured, "CancelTransaction"), "Request"), "Request");
 
         private static T Create<T>(params object?[] args) => (T)Activator.CreateInstance(typeof(T), Flags, null, args, null)!;
 
