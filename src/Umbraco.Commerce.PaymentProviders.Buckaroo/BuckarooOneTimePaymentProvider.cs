@@ -31,6 +31,7 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo
             : base(ctx, logger)
         {
             _httpContextAccessor = httpContextAccessor;
+            StartTransactionAsync = CreateTransactionAsync;
         }
 
         public override bool CanFetchPaymentStatus => true;
@@ -50,14 +51,43 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo
             new("buckarooChargeId"),
             new("buckarooCardCountry"),
             new(PaymentMethodMetaDataKey),
+            new(TransactionKeyMetaDataKey),
         ];
 
         internal const string PaymentMethodMetaDataKey = "buckarooPaymentMethod";
+
+        // The key Buckaroo returns when the payment is started. Core stores it server-side on the order.
+        internal const string TransactionKeyMetaDataKey = "buckarooTransactionKey";
+
+        // Seams for specs, so they can run without reaching Buckaroo.
+        internal BuckarooCancelClient CancelClient { get; set; } = new();
+
+        internal Func<PaymentProviderContext<BuckarooOneTimeSettings>, Task<BuckarooSdk.DataTypes.Response.RequestResponse>> StartTransactionAsync { get; set; }
 
         public override async Task<PaymentFormResult> GenerateFormAsync(PaymentProviderContext<BuckarooOneTimeSettings> context, CancellationToken cancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(context);
 
+            // A transaction left over from an earlier attempt would otherwise stay payable. Failing to close it
+            // must not stop the new payment, but a cancelled caller is not a failure to swallow.
+            try
+            {
+                await CloseStoredTransactionAsync(context, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                // The detail carries the stored key, so it goes to Debug as plain arguments.
+                Logger.Warn("Buckaroo - failed to close the previous transaction for order {OrderNumber} before creating a new one", context.Order.OrderNumber);
+                Logger.Debug("Buckaroo - transaction {TransactionKey} for order {OrderNumber} could not be closed: {Error}", context.Order.Properties[TransactionKeyMetaDataKey]?.Value ?? string.Empty, context.Order.OrderNumber, ex);
+            }
+
+            BuckarooSdk.DataTypes.Response.RequestResponse response = await StartTransactionAsync(context).ConfigureAwait(false);
+
+            return CreateFormResult(response);
+        }
+
+        private async Task<BuckarooSdk.DataTypes.Response.RequestResponse> CreateTransactionAsync(PaymentProviderContext<BuckarooOneTimeSettings> context)
+        {
             OrderReadOnly order = context.Order;
             CurrencyReadOnly currency = await Context.Services.CurrencyService.GetCurrencyAsync(order.CurrencyId);
             string currencyCode = currency.Code.ToUpperInvariant();
@@ -84,7 +114,7 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo
                 PushUrl = context.Urls.CallbackUrl,
             };
 
-            BuckarooSdk.DataTypes.Response.RequestResponse response = await BuckarooClientHelper
+            return await BuckarooClientHelper
                 .GetAuthenticatedRequest(context.Settings)
                 .TransactionRequest()
                 .SetBasicFields(data)
@@ -92,11 +122,49 @@ namespace Umbraco.Commerce.PaymentProviders.Buckaroo
                 .Pay()
                 .ExecuteAsync()
                 .ConfigureAwait(false);
+        }
+
+        internal static PaymentFormResult CreateFormResult(BuckarooSdk.DataTypes.Response.RequestResponse response)
+        {
+            Dictionary<string, string> metaData = [];
+            if (!string.IsNullOrWhiteSpace(response.Key))
+            {
+                metaData.Add(TransactionKeyMetaDataKey, response.Key);
+            }
 
             return new PaymentFormResult
             {
                 Form = new PaymentForm(response.RequiredAction.RedirectURL),
+                MetaData = metaData,
             };
+        }
+
+        public override async Task CloseOpenPaymentAsync(PaymentProviderContext<BuckarooOneTimeSettings> context, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(context);
+
+            // Failures are not caught here: the caller decides what to do with them.
+            await CloseStoredTransactionAsync(context, cancellationToken).ConfigureAwait(false);
+        }
+
+        // Cancels the transaction stored on the order, if any. Buckaroo answering that it was not cancelled
+        // means there is nothing to close. Every other failure is thrown.
+        private async Task CloseStoredTransactionAsync(PaymentProviderContext<BuckarooOneTimeSettings> context, CancellationToken cancellationToken)
+        {
+            string? transactionKey = context.Order.Properties[TransactionKeyMetaDataKey]?.Value;
+            if (string.IsNullOrWhiteSpace(transactionKey))
+            {
+                Logger.Debug("Buckaroo order {OrderNumber} has no transaction to close", context.Order.OrderNumber);
+                return;
+            }
+
+            Logger.Debug("Buckaroo - closing transaction {TransactionKey} for order {OrderNumber}", transactionKey, context.Order.OrderNumber);
+
+            bool cancelled = await CancelClient.CancelAsync(context.Settings, transactionKey, cancellationToken).ConfigureAwait(false);
+            if (!cancelled)
+            {
+                Logger.Info("Buckaroo reported the transaction for order {OrderNumber} as not cancelled, so there was nothing to close", context.Order.OrderNumber);
+            }
         }
 
         public override async Task<CallbackResult> ProcessCallbackAsync(PaymentProviderContext<BuckarooOneTimeSettings> context, CancellationToken cancellationToken = default)
